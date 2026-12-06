@@ -1,7 +1,7 @@
+python
 import streamlit as st
 import yfinance as yf
 import pandas as pd
-import pandas_ta as ta
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
@@ -33,7 +33,7 @@ timeframe_map = {
 }
 selected_tf_label = st.sidebar.selectbox("選擇K線週期", list(timeframe_map.keys()), index=4)
 
-# --- 函數：下載資料並計算所有技術指標 ---
+# --- 函數：下載資料並使用純 Pandas 計算所有技術指標 ---
 def get_stock_data(ticker, interval, period):
     df = yf.download(ticker, interval=interval, period=period, progress=False)
     if df.empty or len(df) < 60:
@@ -42,27 +42,30 @@ def get_stock_data(ticker, interval, period):
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
         
+    close = df['Close']
+    
     # 1. 計算均線 (5, 10, 20, 60 MA)
-    df['MA5'] = ta.sma(df['Close'], length=5)
-    df['MA10'] = ta.sma(df['Close'], length=10)
-    df['MA20'] = ta.sma(df['Close'], length=20)
-    df['MA60'] = ta.sma(df['Close'], length=60)
+    df['MA5'] = close.rolling(window=5).mean()
+    df['MA10'] = close.rolling(window=10).mean()
+    df['MA20'] = close.rolling(window=20).mean()
+    df['MA60'] = close.rolling(window=60).mean()
     
-    # 2. 計算布林通道 (預設 20MA, 2倍標準差)
-    bb = ta.bbands(df['Close'], length=20, std=2)
-    df['BB_LOWER'] = bb.iloc[:, 0]
-    df['BB_MID'] = bb.iloc[:, 1]
-    df['BB_UPPER'] = bb.iloc[:, 2]
+    # 2. 計算布林通道 (20MA, 2倍標準差)
+    std20 = close.rolling(window=20).std()
+    df['BB_MID'] = df['MA20']
+    df['BB_UPPER'] = df['BB_MID'] + (2 * std20)
+    df['BB_LOWER'] = df['BB_MID'] - (2 * std20)
     
-    # 3. 計算 MACD (預設 12, 26, 9)
-    macd = ta.macd(df['Close'], fast=12, slow=26, signal=9)
-    df['MACD_LINE'] = macd.iloc[:, 0]   # 快線 (DIF)
-    df['MACD_HIST'] = macd.iloc[:, 1]   # 柱狀體 (OSC)
-    df['MACD_SIGNAL'] = macd.iloc[:, 2] # 慢線 (MACD/DEM)
+    # 3. 計算 MACD (12, 26, 9)
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    df['MACD_LINE'] = ema12 - ema26                                  # 快線 (DIF)
+    df['MACD_SIGNAL'] = df['MACD_LINE'].ewm(span=9, adjust=False).mean() # 慢線 (MACD/DEM)
+    df['MACD_HIST'] = df['MACD_LINE'] - df['MACD_SIGNAL']            # 柱狀體 (OSC)
     
     return df
 
-# --- 函數：檢查短線觸發條件 (條件2的60分、條件3、條件4、條件5的60分) ---
+# --- 函數：檢查短線觸發條件 ---
 def check_intraday_signals(ticker):
     df_60m = get_stock_data(ticker, "60m", "3mo")
     df_15m = get_stock_data(ticker, "15m", "1mo")
