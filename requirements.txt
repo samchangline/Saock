@@ -1,5 +1,4 @@
-text
-streamlit
+0streamlit
 yfinance
 pandas
 plotly
