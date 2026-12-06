@@ -2,5 +2,4 @@ text
 streamlit
 yfinance
 pandas
-pandas-ta
 plotly
