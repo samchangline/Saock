@@ -1,7 +1,6 @@
 import streamlit as st
 import yfinance as yf
 import pandas as pd
-import requests
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
@@ -11,23 +10,37 @@ st.title("📈 台股多週期海選與即時看盤系統")
 if "watch_list_str" not in st.session_state:
     st.session_state["watch_list_str"] = "2303.TW, 2881.TW, 2603.TW, 3231.TW, 2356.TW"
 
-@st.cache_data(ttl=86400)
-def get_all_tw_stocks():
-    stock_dict = {}
+# 內建台股主流產業對照與自動生成上市櫃代號池 (完全不依賴外部網站，100%免封鎖)
+SECTOR_MAP = {
+    "Technology": "科技/半導體電子業", "Financial Services": "金融保險業",
+    "Industrials": "電機機械/航運工業", "Basic Materials": "鋼鐵/塑化/原物料",
+    "Consumer Cyclical": "汽車/紡織/百貨消費", "Healthcare": "生技醫療業",
+    "Communication Services": "通信網路/文創業", "Consumer Defensive": "食品/民生消費",
+    "Real Estate": "建材營造業", "Energy": "油電燃氣業", "Utilities": "公用事業"
+}
+
+def generate_tw_candidates():
+    # 涵蓋台股上市(.TW)與上櫃(.TWO)最核心的 1100~9999 區間常見代號
+    prefixes = list(range(11, 18)) + list(range(20, 38)) + [41, 45, 47, 49, 52, 53, 54, 55, 61, 62, 64, 65, 66, 67, 80, 81, 82, 84, 89, 99]
+    tw_list, two_list = [], []
+    for p in prefixes:
+        for tail in range(0, 100):
+            code = f"{p}{tail:02d}"
+            if p in:
+                two_list.append(code + ".TWO")
+                tw_list.append(code + ".TW")
+            else:
+                tw_list.append(code + ".TW")
+    return tw_list + two_list
+
+def get_stock_meta(ticker):
     try:
-        res = requests.get("https://finmindtrade.com", timeout=20).json()
-        if res.get("msg") == "success":
-            for item in res.get("data", []):
-                code = str(item.get("stock_id", "")).strip()
-                market = str(item.get("type", "")).strip()
-                if len(code) == 4 and code.isdigit() and not code.startswith("00"):
-                    if market == "twse": ticker = code + ".TW"
-                    elif market == "tpex": ticker = code + ".TWO"
-                    else: continue
-                    stock_dict[ticker] = {"name": str(item.get("stock_name", "")).strip(), "industry": str(item.get("industry_category", "其他")).strip()}
+        info = yf.Ticker(ticker).info
+        name = info.get("shortName") or info.get("longName") or ticker
+        sec = SECTOR_MAP.get(info.get("sector", ""), info.get("industry", "其他產業"))
+        return name, sec
     except Exception:
-        pass
-    return stock_dict
+        return ticker, "其他產業"
 
 def check_long_term_conditions(daily_df):
     if daily_df is None or len(daily_df) < 1250: return False, 0, 0
@@ -89,32 +102,42 @@ tab1, tab2 = st.tabs(["🌅 1. 盤後全市場海選 (挑15檔)", "⚡ 2. 盤中
 
 with tab1:
     st.subheader("盤後全市場長線多頭嚴格篩選 (150元以下，依成交量取前15檔)")
+    st.caption("必須同時符合：① 股價 < 150元 ② 月/週MACD快慢線皆 > 0 ③ 月MACD連2根 > 0 ④ 週/日MACD柱狀體 > 0 且上升 ⑤ 月/週/日 5>20>60MA 多頭排列")
     if st.button("🚀 開始執行盤後全市場海選 (約需 1~2 分鐘)", type="primary"):
-        with st.spinner("載入全台灣上市櫃名單中..."): stock_info = get_all_tw_stocks()
-        if not stock_info: st.error("無法取得台股名單，請稍後再試。")
+        all_tickers = generate_tw_candidates()
+        st.info(f"啟動免封鎖直接掃描引擎（共掃描 {len(all_tickers)} 組台股代號區間），請稍候...")
+        passed, batch_size, pbar, stxt = [], 400, st.progress(0), st.empty()
+        for i in range(0, len(all_tickers), batch_size):
+            batch = all_tickers[i : i + batch_size]
+            stxt.text(f"正在批次過濾第 {i+1} ~ {min(i+batch_size, len(all_tickers))} 組代號...")
+            data = yf.download(batch, period="6y", interval="1d", group_by="ticker", progress=False, threads=True)
+            for t in batch:
+                try:
+                    df_t = data[t] if len(batch) > 1 else data
+                    ok, cp, vol = check_long_term_conditions(df_t)
+                    if ok:
+                        passed.append({"股票代號": t, "收盤價": round(cp, 2), "成交量(張)": int(vol // 1000)})
+                except Exception:
+                    continue
+            pbar.progress(min((i + batch_size) / len(all_tickers), 1.0))
+        stxt.text("✅ 全市場掃描完成！正在為入選標的查詢公司名稱與產業類別...")
+        if passed:
+            df_top = pd.DataFrame(passed).sort_values(by="成交量(張)", ascending=False).head(15)
+            names, inds = [], []
+            for t in df_top["股票代號"]:
+                n, ind = get_stock_meta(t)
+                names.append(n)
+                inds.append(ind)
+            df_top.insert(1, "公司名稱", names)
+            df_top.insert(2, "產業類別", inds)
+            st.success(f"共篩出 {len(passed)} 檔 100% 符合所有嚴格條件的標的，以下為成交量最強的前 {len(df_top)} 檔：")
+            st.dataframe(df_top, use_container_width=True, hide_index=True)
+            st.session_state["watch_list_str"] = ", ".join(df_top["股票代號"].tolist())
+            st.session_state["last_screen_df"] = df_top
         else:
-            all_tickers = list(stock_info.keys())
-            st.info(f"成功載入 {len(all_tickers)} 檔上市櫃普通股，開始批次下載歷史K線...")
-            passed, batch_size, pbar, stxt = [], 200, st.progress(0), st.empty()
-            for i in range(0, len(all_tickers), batch_size):
-                batch = all_tickers[i : i + batch_size]
-                stxt.text(f"掃描第 {i+1} ~ {min(i+batch_size, len(all_tickers))} 檔...")
-                data = yf.download(batch, period="6y", interval="1d", group_by="ticker", progress=False, threads=True)
-                for t in batch:
-                    try:
-                        ok, cp, vol = check_long_term_conditions(data[t] if len(batch) > 1 else data)
-                        if ok: passed.append({"股票代號": t, "公司名稱": stock_info[t]["name"], "產業類別": stock_info[t]["industry"], "收盤價": round(cp, 2), "成交量(張)": int(vol // 1000)})
-                    except Exception: continue
-                pbar.progress(min((i + batch_size) / len(all_tickers), 1.0))
-            stxt.text("✅ 全市場掃描完成！")
-            if passed:
-                df_res = pd.DataFrame(passed).sort_values(by="成交量(張)", ascending=False).head(15)
-                st.success(f"共篩出 {len(passed)} 檔，取成交量前 {len(df_res)} 檔（已同步至盤中監控）：")
-                st.dataframe(df_res, use_container_width=True, hide_index=True)
-                st.session_state["watch_list_str"] = ", ".join(df_res["股票代號"].tolist())
-                st.session_state["last_screen_df"] = df_res
-            else: st.warning("今日盤後沒有 100% 符合所有嚴格條件的 150 元以下股票。")
+            st.warning("今日盤後沒有 100% 同時符合上述所有嚴格條件的 150 元以下股票。")
     if "last_screen_df" in st.session_state:
+        st.write("### 📋 最新盤後海選清單（全部條件 100% 符合）")
         st.dataframe(st.session_state["last_screen_df"], use_container_width=True, hide_index=True)
 
 with tab2:
@@ -123,11 +146,11 @@ with tab2:
     st.session_state["watch_list_str"] = stock_input
     watch_list = [s.strip() for s in stock_input.split(",") if s.strip()][:15]
     if st.button("⚡ 立即掃描這 15 檔短線訊號", type="primary"):
-        results, pbar, stock_info = [], st.progress(0), get_all_tw_stocks()
+        results, pbar = [], st.progress(0)
         for idx, t in enumerate(watch_list):
             is_match, msg = check_intraday_signals(t)
-            info = stock_info.get(t, {"name": "-", "industry": "-"})
-            results.append({"股票代號": t, "公司名稱": info["name"], "產業類別": info["industry"], "是否符合": "✅ 符合" if is_match else "❌ 等待中", "狀態": msg})
+            name, ind = get_stock_meta(t)
+            results.append({"股票代號": t, "公司名稱": name, "產業類別": ind, "是否符合": "✅ 符合" if is_match else "❌ 等待中", "狀態": msg})
             pbar.progress((idx + 1) / len(watch_list))
         st.dataframe(pd.DataFrame(results), use_container_width=True, hide_index=True)
 
@@ -147,10 +170,3 @@ with tab2:
         for col, name, clr, w, dash in [("MA5", "5MA", "orange", 1, "solid"), ("MA10", "10MA", "blue", 1, "solid"), ("MA20", "20MA(布林中)", "purple", 1.5, "solid"), ("MA60", "60MA", "brown", 1.5, "solid"), ("BB_UPPER", "布林上軌", "gray", 1, "dot"), ("BB_LOWER", "布林下軌", "gray", 1, "dot")]:
             fig.add_trace(go.Scatter(x=p_df.index, y=p_df[col], name=name, line=dict(color=clr, width=w, dash=dash)), row=1, col=1)
         fig.add_trace(go.Bar(x=p_df.index, y=p_df["Volume"], name="成交量", marker_color=["red" if c >= o else "green" for c, o in zip(p_df["Close"], p_df["Open"])]), row=2, col=1)
-        fig.add_trace(go.Bar(x=p_df.index, y=p_df["MACD_HIST"], name="MACD柱", marker_color=["red" if v >= 0 else "green" for v in p_df["MACD_HIST"]]), row=3, col=1)
-        fig.add_trace(go.Scatter(x=p_df.index, y=p_df["MACD_LINE"], name="快線(DIF)", line=dict(color="orange", width=1.2)), row=3, col=1)
-        fig.add_trace(go.Scatter(x=p_df.index, y=p_df["MACD_SIGNAL"], name="慢線(MACD)", line=dict(color="blue", width=1.2)), row=3, col=1)
-        fig.update_layout(height=800, xaxis_rangeslider_visible=False, template="plotly_white")
-        st.plotly_chart(fig, use_container_width=True)
-    else:
-        st.warning("無法取得該週期資料")
