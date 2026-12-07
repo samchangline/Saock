@@ -1,14 +1,29 @@
 import streamlit as st
 import yfinance as yf
 import pandas as pd
+import requests
+import urllib3
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 st.set_page_config(layout="wide", page_title="台股多週期海選與即時看盤")
 st.title("📈 台股多週期海選與即時看盤系統")
 
 if "watch_list_str" not in st.session_state:
     st.session_state["watch_list_str"] = "2303.TW, 2881.TW, 2603.TW, 3231.TW, 2356.TW"
+
+IND_MAP = {
+    "01": "水泥工業", "02": "食品工業", "03": "塑膠工業", "04": "紡織纖維",
+    "05": "電機機械", "06": "電器電纜", "08": "玻璃陶瓷", "09": "造紙工業",
+    "10": "鋼鐵工業", "11": "橡膠工業", "12": "汽車工業", "14": "建材營造",
+    "15": "航運業", "16": "觀光餐旅", "17": "金融保險", "18": "貿易百貨",
+    "20": "其他", "21": "化學工業", "22": "生技醫療業", "23": "油電燃氣業",
+    "24": "半導體業", "25": "電腦及週邊設備業", "26": "光電業", "27": "通信網路業",
+    "28": "電子零組件業", "29": "電子通路業", "30": "資訊服務業", "31": "其他電子業",
+    "32": "文化創意業", "33": "農業科技業", "34": "電子商務", "35": "綠能環保",
+    "36": "數位雲端", "37": "運動休閒", "38": "居家生活"
+}
 
 SECTOR_MAP = {
     "Technology": "科技/半導體電子業", "Financial Services": "金融保險業",
@@ -18,21 +33,30 @@ SECTOR_MAP = {
     "Real Estate": "建材營造業", "Energy": "油電燃氣業", "Utilities": "公用事業"
 }
 
-def generate_tw_candidates():
-    prefixes = list(range(11, 18)) + list(range(20, 38)) + [41, 45, 47, 49, 52, 53, 54, 55, 61, 62, 64, 65, 66, 67, 80, 81, 82, 84, 89, 99]
-    otc_prefixes = {30, 31, 32, 33, 34, 35, 36, 37, 41, 45, 47, 49, 52, 53, 54, 55, 61, 62, 64, 65, 66, 67, 80, 81, 82, 84, 89}
-    tw_list, two_list = [], []
-    for p in prefixes:
-        for tail in range(0, 100):
-            code = f"{p}{tail:02d}"
-            if p in otc_prefixes:
-                two_list.append(code + ".TWO")
-                tw_list.append(code + ".TW")
-            else:
-                tw_list.append(code + ".TW")
-    return tw_list + two_list
+@st.cache_data(ttl=86400)
+def get_tw_chinese_dict():
+    zh_dict = {}
+    headers = {"User-Agent": "Mozilla/5.0"}
+    sources = [
+        ("https://twse.com.tw", ".TW"),
+        ("https://tpex.org.tw", ".TWO")
+    ]
+    for url, suffix in sources:
+        try:
+            res = requests.get(url, headers=headers, timeout=15, verify=False).json()
+            for item in res:
+                code = str(item.get("公司代號", "")).strip()
+                if len(code) == 4 and code.isdigit():
+                    name = str(item.get("公司簡稱", "")).strip()
+                    ind_code = str(item.get("產業別", "")).strip().zfill(2)
+                    zh_dict[code + suffix] = (name, IND_MAP.get(ind_code, "其他產業"))
+        except Exception:
+            pass
+    return zh_dict
 
-def get_stock_meta(ticker):
+def get_stock_meta(ticker, zh_dict):
+    if ticker in zh_dict:
+        return zh_dict[ticker]
     try:
         info = yf.Ticker(ticker).info
         name = info.get("shortName") or info.get("longName") or ticker
@@ -40,6 +64,19 @@ def get_stock_meta(ticker):
         return name, sec
     except Exception:
         return ticker, "其他產業"
+
+def generate_tw_candidates(zh_dict):
+    if len(zh_dict) > 500:
+        return list(zh_dict.keys())
+    prefixes = list(range(11, 18)) + list(range(20, 38)) + [41, 45, 47, 49, 52, 53, 54, 55, 61, 62, 64, 65, 66, 67, 80, 81, 82, 84, 89, 99]
+    otc = {30, 31, 32, 33, 34, 35, 36, 37, 41, 45, 47, 49, 52, 53, 54, 55, 61, 62, 64, 65, 66, 67, 80, 81, 82, 84, 89}
+    cands = []
+    for p in prefixes:
+        for tail in range(0, 100):
+            code = f"{p}{tail:02d}"
+            cands.append(code + ".TW")
+            if p in otc: cands.append(code + ".TWO")
+    return cands
 
 def check_long_term_conditions(daily_df):
     if daily_df is None or len(daily_df) < 1250: return False, 0, 0
@@ -74,20 +111,33 @@ def check_long_term_conditions(daily_df):
     return True, latest_close, latest_vol
 
 def get_stock_data(ticker, interval, period):
-    df = yf.download(ticker, interval=interval, period=period, progress=False)
-    if df.empty or len(df) < 60: return None
-    if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
-    c = df["Close"]
-    df["MA5"], df["MA10"], df["MA20"], df["MA60"] = c.rolling(5).mean(), c.rolling(10).mean(), c.rolling(20).mean(), c.rolling(60).mean()
-    std20 = c.rolling(20).std()
-    df["BB_UPPER"], df["BB_LOWER"] = df["MA20"] + (2 * std20), df["MA20"] - (2 * std20)
-    df["MACD_LINE"] = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
-    df["MACD_SIGNAL"] = df["MACD_LINE"].ewm(span=9, adjust=False).mean()
-    df["MACD_HIST"] = df["MACD_LINE"] - df["MACD_SIGNAL"]
-    return df
+    try:
+        df = yf.Ticker(ticker).history(period=period, interval=interval)
+        if df is None or df.empty or len(df) < 60:
+            return None
+        df = df.dropna(subset=["Open", "High", "Low", "Close"])
+        if len(df) < 60:
+            return None
+        c = df["Close"]
+        df["MA5"] = c.rolling(5).mean()
+        df["MA10"] = c.rolling(10).mean()
+        df["MA20"] = c.rolling(20).mean()
+        df["MA60"] = c.rolling(60).mean()
+        std20 = c.rolling(20).std()
+        df["BB_UPPER"] = df["MA20"] + (2 * std20)
+        df["BB_LOWER"] = df["MA20"] - (2 * std20)
+        df["MACD_LINE"] = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+        df["MACD_SIGNAL"] = df["MACD_LINE"].ewm(span=9, adjust=False).mean()
+        df["MACD_HIST"] = df["MACD_LINE"] - df["MACD_SIGNAL"]
+        return df
+    except Exception:
+        return None
 
 def check_intraday_signals(ticker):
-    d60, d15, d5, d1 = get_stock_data(ticker, "60m", "3mo"), get_stock_data(ticker, "15m", "1mo"), get_stock_data(ticker, "5m", "1mo"), get_stock_data(ticker, "1m", "5d")
+    d60 = get_stock_data(ticker, "60m", "3mo")
+    d15 = get_stock_data(ticker, "15m", "1mo")
+    d5 = get_stock_data(ticker, "5m", "1mo")
+    d1 = get_stock_data(ticker, "1m", "5d")
     if any(d is None for d in [d60, d15, d5, d1]): return False, "資料不足"
     c60 = (d60["MACD_HIST"].iloc[-1] > 0) and (d60["MACD_HIST"].iloc[-1] > d60["MACD_HIST"].iloc[-2]) and (d60["MA5"].iloc[-1] > d60["MA20"].iloc[-1] > d60["MA60"].iloc[-1])
     c15 = (d15["MACD_HIST"].iloc[-2] <= 0) and (d15["MACD_HIST"].iloc[-1] > 0)
@@ -97,38 +147,33 @@ def check_intraday_signals(ticker):
     st_list = [x for x, ok in [("60分多頭✓", c60), ("15分翻紅✓", c15), ("5分翻紅✓", c5), ("1分放大✓", c1)] if ok]
     return False, " | ".join(st_list) if st_list else "尚未觸發"
 
+zh_dict = get_tw_chinese_dict()
 tab1, tab2 = st.tabs(["🌅 1. 盤後全市場海選 (挑15檔)", "⚡ 2. 盤中即時監控與看盤"])
 
 with tab1:
     st.subheader("盤後全市場長線多頭嚴格篩選 (150元以下，依成交量取前15檔)")
     st.caption("必須同時符合：① 股價 < 150元 ② 月/週MACD快慢線皆 > 0 ③ 月MACD連2根 > 0 ④ 週/日MACD柱狀體 > 0 且上升 ⑤ 月/週/日 5>20>60MA 多頭排列")
     if st.button("🚀 開始執行盤後全市場海選 (約需 1~2 分鐘)", type="primary"):
-        all_tickers = generate_tw_candidates()
-        st.info(f"啟動免封鎖直接掃描引擎（共掃描 {len(all_tickers)} 組台股代號區間），請稍候...")
-        passed, batch_size, pbar, stxt = [], 400, st.progress(0), st.empty()
+        all_tickers = generate_tw_candidates(zh_dict)
+        st.info(f"啟動掃描引擎（共掃描 {len(all_tickers)} 檔標的），請稍候...")
+        passed, batch_size, pbar, stxt = [], 300, st.progress(0), st.empty()
         for i in range(0, len(all_tickers), batch_size):
             batch = all_tickers[i : i + batch_size]
-            stxt.text(f"正在批次過濾第 {i+1} ~ {min(i+batch_size, len(all_tickers))} 組代號...")
+            stxt.text(f"正在批次過濾第 {i+1} ~ {min(i+batch_size, len(all_tickers))} 檔...")
             data = yf.download(batch, period="6y", interval="1d", group_by="ticker", progress=False, threads=True)
             for t in batch:
                 try:
                     df_t = data[t] if len(batch) > 1 else data
                     ok, cp, vol = check_long_term_conditions(df_t)
                     if ok:
-                        passed.append({"股票代號": t, "收盤價": round(cp, 2), "成交量(張)": int(vol // 1000)})
+                        name, ind = get_stock_meta(t, zh_dict)
+                        passed.append({"股票代號": t, "公司名稱": name, "產業類別": ind, "收盤價": round(cp, 2), "成交量(張)": int(vol // 1000)})
                 except Exception:
                     continue
             pbar.progress(min((i + batch_size) / len(all_tickers), 1.0))
-        stxt.text("✅ 全市場掃描完成！正在為入選標的查詢公司名稱與產業類別...")
+        stxt.text("✅ 全市場掃描完成！")
         if passed:
             df_top = pd.DataFrame(passed).sort_values(by="成交量(張)", ascending=False).head(15)
-            names, inds = [], []
-            for t in df_top["股票代號"]:
-                n, ind = get_stock_meta(t)
-                names.append(n)
-                inds.append(ind)
-            df_top.insert(1, "公司名稱", names)
-            df_top.insert(2, "產業類別", inds)
             st.success(f"共篩出 {len(passed)} 檔 100% 符合所有嚴格條件的標的，以下為成交量最強的前 {len(df_top)} 檔：")
             st.dataframe(df_top, use_container_width=True, hide_index=True)
             st.session_state["watch_list_str"] = ", ".join(df_top["股票代號"].tolist())
@@ -148,7 +193,7 @@ with tab2:
         results, pbar = [], st.progress(0)
         for idx, t in enumerate(watch_list):
             is_match, msg = check_intraday_signals(t)
-            name, ind = get_stock_meta(t)
+            name, ind = get_stock_meta(t, zh_dict)
             results.append({"股票代號": t, "公司名稱": name, "產業類別": ind, "是否符合": "✅ 符合" if is_match else "❌ 等待中", "狀態": msg})
             pbar.progress((idx + 1) / len(watch_list))
         st.dataframe(pd.DataFrame(results), use_container_width=True, hide_index=True)
@@ -156,17 +201,4 @@ with tab2:
     st.divider()
     st.subheader("📊 個股多週期技術分析圖表")
     col1, col2 = st.columns(2)
-    with col1: selected_stock = st.selectbox("選擇股票", watch_list if watch_list else ["2303.TW"])
-    tf_map = {"1分鐘": ("1m", "5d"), "5分鐘": ("5m", "1mo"), "15分鐘": ("15m", "1mo"), "60分鐘": ("60m", "3mo"), "日線": ("1d", "1y"), "週線": ("1wk", "3y"), "月線": ("1mo", "10y")}
-    with col2: selected_tf = st.selectbox("選擇週期", list(tf_map.keys()), index=4)
-
-    chart_df = get_stock_data(selected_stock, *tf_map[selected_tf])
-    if chart_df is not None:
-        p_df = chart_df.tail(100).copy()
-        p_df.index = p_df.index.astype(str)
-        fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.03, row_heights=[0.6, 0.2, 0.2])
-        fig.add_trace(go.Candlestick(x=p_df.index, open=p_df["Open"], high=p_df["High"], low=p_df["Low"], close=p_df["Close"], name="K線", increasing_line_color="red", decreasing_line_color="green"), row=1, col=1)
-        for col, name, clr, w, dash in [("MA5", "5MA", "orange", 1, "solid"), ("MA10", "10MA", "blue", 1, "solid"), ("MA20", "20MA(布林中)", "purple", 1.5, "solid"), ("MA60", "60MA", "brown", 1.5, "solid"), ("BB_UPPER", "布林上軌", "gray", 1, "dot"), ("BB_LOWER", "布林下軌", "gray", 1, "dot")]:
-            fig.add_trace(go.Scatter(x=p_df.index, y=p_df[col], name=name, line=dict(color=clr, width=w, dash=dash)), row=1, col=1)
-        fig.add_trace(go.Bar(x=p_df.index, y=p_df["Volume"], name="成交量", marker_color=["red" if c >= o else "green" for c, o in zip(p_df["Close"], p_df["Open"])]), row=2, col=1)
-        fig.add_trace(go.Bar(x=p_df.index, y=p_df["MACD_HIST"], name="MACD柱", marker_color=["red" if v >= 0 else "green" for v in p_df["MACD_HIST"]]), row=3, col=1)
+    with col1:
