@@ -10,7 +10,7 @@ from plotly.subplots import make_subplots
 st.set_page_config(layout="wide", page_title="台股多週期海選與即時看盤")
 st.title("📈 台股多週期海選與即時看盤系統")
 
-# 初始化自選股清單狀態 (預設先放幾檔 150 元以下代表股供測試)
+# 初始化自選股清單狀態
 if "watch_list_str" not in st.session_state:
     st.session_state["watch_list_str"] = "2303.TW, 2881.TW, 2603.TW, 3231.TW, 2356.TW"
 
@@ -33,7 +33,6 @@ def get_all_tw_stocks():
             for row in rows:
                 cols = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
                 if len(cols) >= 6:
-                    # 過濾出普通股 (CFICode == ESVUFR)
                     cfi = re.sub(r"<.*?>", "", cols[5]).strip()
                     if cfi == "ESVUFR":
                         code_name = re.sub(r"<.*?>", "", cols[0]).strip()
@@ -79,7 +78,7 @@ def get_all_tw_stocks():
 
     return stock_dict
 
-# --- 函數 2：計算長線海選條件 (月、週、日線) ---
+# --- 函數 2：計算長線海選條件 (月、週、日線嚴格全數符合) ---
 def check_long_term_conditions(daily_df):
     if daily_df is None or len(daily_df) < 1250: # 需約 5 年以上日線才能算出月 60MA
         return False, 0, 0
@@ -91,7 +90,7 @@ def check_long_term_conditions(daily_df):
     latest_close = float(daily_df["Close"].iloc[-1])
     latest_vol = float(daily_df["Volume"].iloc[-1])
 
-    # 價格濾網：150 元以下 (且排除成交量過低的殭屍股 < 500張)
+    # 價格濾網：150 元以下 (且排除成交量過低 < 500張)
     if latest_close >= 150 or latest_close <= 0 or latest_vol < 500000:
         return False, latest_close, latest_vol
 
@@ -101,15 +100,17 @@ def check_long_term_conditions(daily_df):
         ma60 = series.rolling(60).mean()
         ema12 = series.ewm(span=12, adjust=False).mean()
         ema26 = series.ewm(span=26, adjust=False).mean()
-        dif = ema12 - ema26
-        macd = dif.ewm(span=9, adjust=False).mean()
-        hist = dif - macd
-        return ma5, ma20, ma60, hist
+        dif = ema12 - ema26                                # 快線 (DIF)
+        macd = dif.ewm(span=9, adjust=False).mean()        # 慢線 (MACD/DEM)
+        hist = dif - macd                                  # 柱狀體 (OSC)
+        return ma5, ma20, ma60, dif, macd, hist
 
-    # 1. 日線指標與條件檢查
-    d_ma5, d_ma20, d_ma60, d_hist = calc_indicators(daily_df["Close"])
+    # 1. 日線條件檢查
+    d_ma5, d_ma20, d_ma60, d_dif, d_macd, d_hist = calc_indicators(daily_df["Close"])
+    # 日線 5>20>60MA 多頭排列
     if not (d_ma5.iloc[-1] > d_ma20.iloc[-1] > d_ma60.iloc[-1]):
         return False, latest_close, latest_vol
+    # 日線 MACD 柱狀體在 0 軸之上且較前一根上升
     if not (d_hist.iloc[-1] > 0 and d_hist.iloc[-1] > d_hist.iloc[-2]):
         return False, latest_close, latest_vol
 
@@ -117,19 +118,29 @@ def check_long_term_conditions(daily_df):
     weekly_close = daily_df["Close"].groupby(daily_df.index.to_period("W")).last()
     if len(weekly_close) < 65:
         return False, latest_close, latest_vol
-    w_ma5, w_ma20, w_ma60, w_hist = calc_indicators(weekly_close)
+    w_ma5, w_ma20, w_ma60, w_dif, w_macd, w_hist = calc_indicators(weekly_close)
+    # 週線 5>20>60MA 多頭排列
     if not (w_ma5.iloc[-1] > w_ma20.iloc[-1] > w_ma60.iloc[-1]):
         return False, latest_close, latest_vol
+    # 週線 MACD 快線與慢線皆在 0 軸之上
+    if not (w_dif.iloc[-1] > 0 and w_macd.iloc[-1] > 0):
+        return False, latest_close, latest_vol
+    # 週線 MACD 柱狀體在 0 軸之上且較前一根上升
     if not (w_hist.iloc[-1] > 0 and w_hist.iloc[-1] > w_hist.iloc[-2]):
         return False, latest_close, latest_vol
 
-    # 3. 月線合成與條件檢查 (月 MACD 連續兩根在 0 軸之上且為紅柱，且 5>20>60MA)
+    # 3. 月線合成與條件檢查
     monthly_close = daily_df["Close"].groupby(daily_df.index.to_period("M")).last()
     if len(monthly_close) < 62:
         return False, latest_close, latest_vol
-    m_ma5, m_ma20, m_ma60, m_hist = calc_indicators(monthly_close)
+    m_ma5, m_ma20, m_ma60, m_dif, m_macd, m_hist = calc_indicators(monthly_close)
+    # 月線 5>20>60MA 多頭排列
     if not (m_ma5.iloc[-1] > m_ma20.iloc[-1] > m_ma60.iloc[-1]):
         return False, latest_close, latest_vol
+    # 月線 MACD 快線與慢線皆在 0 軸之上
+    if not (m_dif.iloc[-1] > 0 and m_macd.iloc[-1] > 0):
+        return False, latest_close, latest_vol
+    # 月線 MACD 柱狀體連續兩根在 0 軸之上 (翻紅)
     if not (m_hist.iloc[-1] > 0 and m_hist.iloc[-2] > 0):
         return False, latest_close, latest_vol
 
@@ -161,7 +172,7 @@ def get_stock_data(ticker, interval, period):
     df["MACD_HIST"] = df["MACD_LINE"] - df["MACD_SIGNAL"]
     return df
 
-# --- 函數 4：檢查盤中短線共振條件 ---
+# --- 函數 4：檢查盤中短線共振條件 (必須全數符合) ---
 def check_intraday_signals(ticker):
     df_60m = get_stock_data(ticker, "60m", "3mo")
     df_15m = get_stock_data(ticker, "15m", "1mo")
@@ -171,14 +182,19 @@ def check_intraday_signals(ticker):
     if any(d is None for d in [df_60m, df_15m, df_5m, df_1m]):
         return False, "資料不足"
         
+    # 60分K：柱狀體 > 0 且上升，且 5>20>60MA 多頭排列
     c60_macd = (df_60m["MACD_HIST"].iloc[-1] > 0) and (df_60m["MACD_HIST"].iloc[-1] > df_60m["MACD_HIST"].iloc[-2])
     c60_ma = (df_60m["MA5"].iloc[-1] > df_60m["MA20"].iloc[-1] > df_60m["MA60"].iloc[-1])
+    
+    # 15分K 與 5分K：MACD 柱狀體由黑(<=0)翻紅(>0)
     c15_flip = (df_15m["MACD_HIST"].iloc[-2] <= 0) and (df_15m["MACD_HIST"].iloc[-1] > 0)
     c5_flip = (df_5m["MACD_HIST"].iloc[-2] <= 0) and (df_5m["MACD_HIST"].iloc[-1] > 0)
+    
+    # 1分K：柱狀體較前一根大
     c1_grow = df_1m["MACD_HIST"].iloc[-1] > df_1m["MACD_HIST"].iloc[-2]
     
     if c60_macd and c60_ma and c15_flip and c5_flip and c1_grow:
-        return True, "🔥 全部短線條件觸發！"
+        return True, "🔥 100% 全部條件共振觸發！"
     else:
         status = []
         if c60_macd and c60_ma: status.append("60分多頭✓")
@@ -192,8 +208,8 @@ tab1, tab2 = st.tabs(["🌅 1. 盤後全市場海選 (挑15檔)", "⚡ 2. 盤中
 
 # ---------------- 分頁 1：盤後海選 ----------------
 with tab1:
-    st.subheader("盤後全市場長線多頭篩選 (150元以下，依成交量取前15檔)")
-    st.caption("篩選條件：① 股價 < 150元 ② 月MACD連續兩根在0軸上紅柱 ③ 週/日MACD在0軸上且柱狀體上升 ④ 月/週/日 5>20>60MA 多頭排列")
+    st.subheader("盤後全市場長線多頭嚴格篩選 (150元以下，依成交量取前15檔)")
+    st.caption("必須同時符合：① 股價 < 150元 ② 月/週MACD快慢線皆 > 0 ③ 月MACD連2根 > 0 ④ 週/日MACD柱狀體 > 0 且上升 ⑤ 月/週/日 5>20>60MA 多頭排列")
     
     if st.button("🚀 開始執行盤後全市場海選 (約需 1~2 分鐘)", type="primary"):
         with st.spinner("正在載入全台灣上市櫃公司名單與產業類別..."):
@@ -203,7 +219,7 @@ with tab1:
             st.error("無法取得台股名單，請稍後再試。")
         else:
             all_tickers = list(stock_info.keys())
-            st.info(f"成功載入 {len(all_tickers)} 檔上市櫃普通股，開始批次下載歷史K線進行過濾...")
+            st.info(f"成功載入 {len(all_tickers)} 檔上市櫃普通股，開始批次下載歷史K線進行嚴格過濾...")
             
             passed_stocks = []
             batch_size = 200
@@ -218,16 +234,3 @@ with tab1:
                 
                 for ticker in batch:
                     try:
-                        df_t = data[ticker] if len(batch) > 1 else data
-                        is_ok, close_p, vol = check_long_term_conditions(df_t)
-                        if is_ok:
-                            passed_stocks.append({
-                                "股票代號": ticker,
-                                "公司名稱": stock_info[ticker]["name"],
-                                "產業類別": stock_info[ticker]["industry"],
-                                "收盤價": round(close_p, 2),
-                                "成交量(張)": int(vol // 1000)
-                            })
-                    except Exception:
-                        continue
-                
