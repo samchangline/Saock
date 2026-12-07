@@ -2,6 +2,7 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import requests
+import re
 import urllib3
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -13,59 +14,49 @@ st.title("📈 台股多週期海選與即時看盤系統")
 if "watch_list_str" not in st.session_state:
     st.session_state["watch_list_str"] = "2303.TW, 2881.TW, 2603.TW, 3231.TW, 2356.TW"
 
-IND_MAP = {
-    "01": "水泥工業", "02": "食品工業", "03": "塑膠工業", "04": "紡織纖維",
-    "05": "電機機械", "06": "電器電纜", "08": "玻璃陶瓷", "09": "造紙工業",
-    "10": "鋼鐵工業", "11": "橡膠工業", "12": "汽車工業", "14": "建材營造",
-    "15": "航運業", "16": "觀光餐旅", "17": "金融保險", "18": "貿易百貨",
-    "20": "其他", "21": "化學工業", "22": "生技醫療業", "23": "油電燃氣業",
-    "24": "半導體業", "25": "電腦及週邊設備業", "26": "光電業", "27": "通信網路業",
-    "28": "電子零組件業", "29": "電子通路業", "30": "資訊服務業", "31": "其他電子業",
-    "32": "文化創意業", "33": "農業科技業", "34": "電子商務", "35": "綠能環保",
-    "36": "數位雲端", "37": "運動休閒", "38": "居家生活"
-}
-
-SECTOR_MAP = {
-    "Technology": "科技/半導體電子業", "Financial Services": "金融保險業",
-    "Industrials": "電機機械/航運工業", "Basic Materials": "鋼鐵/塑化/原物料",
-    "Consumer Cyclical": "汽車/紡織/百貨消費", "Healthcare": "生技醫療業",
-    "Communication Services": "通信網路/文創業", "Consumer Defensive": "食品/民生消費",
-    "Real Estate": "建材營造業", "Energy": "油電燃氣業", "Utilities": "公用事業"
-}
-
 @st.cache_data(ttl=86400)
 def get_tw_chinese_dict():
     zh_dict = {}
-    headers = {"User-Agent": "Mozilla/5.0"}
-    sources = [
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    # 方法1：直接解析證交所公開發行公司網頁 (對美國雲端主機最穩定)
+    urls = [
         ("https://twse.com.tw", ".TW"),
-        ("https://tpex.org.tw", ".TWO")
+        ("https://twse.com.tw", ".TWO")
     ]
-    for url, suffix in sources:
+    for url, suffix in urls:
         try:
-            res = requests.get(url, headers=headers, timeout=15, verify=False).json()
-            for item in res:
-                code = str(item.get("公司代號", "")).strip()
-                if len(code) == 4 and code.isdigit():
-                    name = str(item.get("公司簡稱", "")).strip()
-                    ind_code = str(item.get("產業別", "")).strip().zfill(2)
-                    zh_dict[code + suffix] = (name, IND_MAP.get(ind_code, "其他產業"))
+            res = requests.get(url, headers=headers, timeout=15, verify=False)
+            res.encoding = "ms950"
+            rows = re.findall(r"<tr[^>]*>(.*?)</tr>", res.text, re.S)
+            for row in rows:
+                cols = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
+                if len(cols) >= 6 and re.sub(r"<.*?>", "", cols[5]).strip() == "ESVUFR":
+                    code_name = re.sub(r"<.*?>", "", cols[0]).strip()
+                    parts = re.split(r"[\s\u3000]+", code_name, maxsplit=1)
+                    if len(parts) == 2 and len(parts[0]) == 4 and parts[0].isdigit():
+                        ind = re.sub(r"<.*?>", "", cols[4]).strip() or "其他產業"
+                        zh_dict[parts[0] + suffix] = (parts[1].strip(), ind)
         except Exception:
             pass
     return zh_dict
 
 def get_stock_meta(ticker, zh_dict):
-    if ticker in zh_dict: return zh_dict[ticker]
+    if ticker in zh_dict:
+        return zh_dict[ticker]
+    # 備援：若連不上證交所，改抓 Yahoo 奇摩股市網頁標題取得中文名稱
     try:
-        info = yf.Ticker(ticker).info
-        name = info.get("shortName") or info.get("longName") or ticker
-        sec = SECTOR_MAP.get(info.get("sector", ""), info.get("industry", "其他產業"))
-        return name, sec
+        code = ticker.split(".")[0]
+        r = requests.get(f"https://yahoo.com{code}", headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+        m = re.search(r"<title>(.*?)\(", r.text)
+        if m:
+            return m.group(1).strip(), "台股上市櫃"
     except Exception:
-        return ticker, "其他產業"
+        pass
+    return ticker, "其他產業"
 
 def generate_tw_candidates(zh_dict):
-    if len(zh_dict) > 500: return list(zh_dict.keys())
+    if len(zh_dict) > 500:
+        return list(zh_dict.keys())
     prefixes = list(range(11, 18)) + list(range(20, 38)) + [41, 45, 47, 49, 52, 53, 54, 55, 61, 62, 64, 65, 66, 67, 80, 81, 82, 84, 89, 99]
     otc = {30, 31, 32, 33, 34, 35, 36, 37, 41, 45, 47, 49, 52, 53, 54, 55, 61, 62, 64, 65, 66, 67, 80, 81, 82, 84, 89}
     cands = []
@@ -110,10 +101,14 @@ def check_long_term_conditions(daily_df):
 
 def get_stock_data(ticker, interval, period):
     try:
-        df = yf.Ticker(ticker).history(period=period, interval=interval)
-        if df is None or df.empty or len(df) < 60: return None
+        df = yf.download(ticker, interval=interval, period=period, progress=False)
+        if df is None or df.empty:
+            return None
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
         df = df.dropna(subset=["Open", "High", "Low", "Close"])
-        if len(df) < 60: return None
+        if len(df) < 30:
+            return None
         c = df["Close"]
         df["MA5"] = c.rolling(5).mean()
         df["MA10"] = c.rolling(10).mean()
@@ -134,7 +129,8 @@ def check_intraday_signals(ticker):
     d15 = get_stock_data(ticker, "15m", "1mo")
     d5 = get_stock_data(ticker, "5m", "1mo")
     d1 = get_stock_data(ticker, "1m", "5d")
-    if any(d is None for d in [d60, d15, d5, d1]): return False, "資料不足"
+    if any(d is None or len(d) < 60 for d in [d60, d15, d5, d1]):
+        return False, "資料不足(需等開盤累積K線)"
     c60 = (d60["MACD_HIST"].iloc[-1] > 0) and (d60["MACD_HIST"].iloc[-1] > d60["MACD_HIST"].iloc[-2]) and (d60["MA5"].iloc[-1] > d60["MA20"].iloc[-1] > d60["MA60"].iloc[-1])
     c15 = (d15["MACD_HIST"].iloc[-2] <= 0) and (d15["MACD_HIST"].iloc[-1] > 0)
     c5 = (d5["MACD_HIST"].iloc[-2] <= 0) and (d5["MACD_HIST"].iloc[-1] > 0)
@@ -197,3 +193,6 @@ with tab2:
     st.divider()
     st.subheader("📊 個股多週期技術分析圖表")
     selected_stock = st.selectbox("選擇股票", watch_list if watch_list else ["2303.TW"], format_func=lambda x: f"{x} {get_stock_meta(x, zh_dict)[0]}")
+    tf_map = {"1分鐘": ("1m", "5d"), "5分鐘": ("5m", "1mo"), "15分鐘": ("15m", "1mo"), "60分鐘": ("60m", "3mo"), "日線": ("1d", "1y"), "週線": ("1wk", "3y"), "月線": ("1mo", "10y")}
+    selected_tf = st.selectbox("選擇週期", list(tf_map.keys()), index=4)
+
