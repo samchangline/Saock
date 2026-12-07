@@ -2,7 +2,6 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import requests
-import re
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
@@ -15,58 +14,27 @@ if "watch_list_str" not in st.session_state:
 @st.cache_data(ttl=86400)
 def get_all_tw_stocks():
     stock_dict = {}
-    headers = {"User-Agent": "Mozilla/5.0"}
-    urls = [
-        ("https://twse.com.tw", ".TW"),
-        ("https://twse.com.tw", ".TWO")
-    ]
-    for url, suffix in urls:
-        try:
-            res = requests.get(url, headers=headers, timeout=15)
-            res.encoding = "ms950"
-            rows = re.findall(r"<tr[^>]*>(.*?)</tr>", res.text, re.S)
-            for row in rows:
-                cols = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
-                if len(cols) >= 6:
-                    cfi = re.sub(r"<.*?>", "", cols[5]).strip()
-                    if cfi == "ESVUFR":
-                        code_name = re.sub(r"<.*?>", "", cols[0]).strip()
-                        parts = re.split(r"[\s\u3000]+", code_name, maxsplit=1)
-                        if len(parts) == 2 and len(parts[0]) == 4 and parts[0].isdigit():
-                            ticker = parts[0] + suffix
-                            name = parts[1].strip()
-                            ind = re.sub(r"<.*?>", "", cols[4]).strip() or "其他"
-                            stock_dict[ticker] = {"name": name, "industry": ind}
-        except Exception:
-            pass
-    if len(stock_dict) < 500:
-        ind_map = {
-            "01": "水泥工業", "02": "食品工業", "03": "塑膠工業", "04": "紡織纖維",
-            "05": "電機機械", "06": "電器電纜", "08": "玻璃陶瓷", "09": "造紙工業",
-            "10": "鋼鐵工業", "11": "橡膠工業", "12": "汽車工業", "14": "建材營造",
-            "15": "航運業", "16": "觀光餐旅", "17": "金融保險", "18": "貿易百貨",
-            "20": "其他", "21": "化學工業", "22": "生技醫療業", "23": "油電燃氣業",
-            "24": "半導體業", "25": "電腦及週邊設備業", "26": "光電業", "27": "通信網路業",
-            "28": "電子零組件業", "29": "電子通路業", "30": "資訊服務業", "31": "其他電子業",
-            "32": "文化創意業", "33": "農業科技業", "34": "電子商務", "35": "綠能環保",
-            "36": "數位雲端", "37": "運動休閒", "38": "居家生活"
-        }
-        api_sources = [
-            ("https://twse.com.tw", ".TW"),
-            ("https://tpex.org.tw", ".TWO")
-        ]
-        for api_url, suffix in api_sources:
-            try:
-                data = requests.get(api_url, headers=headers, timeout=15).json()
-                for item in data:
-                    code = str(item.get("公司代號", "")).strip()
-                    if len(code) == 4 and code.isdigit():
-                        ticker = code + suffix
-                        name = str(item.get("公司簡稱", "")).strip()
-                        ind_code = str(item.get("產業別", "")).strip().zfill(2)
-                        stock_dict[ticker] = {"name": name, "industry": ind_map.get(ind_code, "其他")}
-            except Exception:
-                pass
+    # 改用 FinMind 免費公開資料集 (對海外雲端主機極度友善，免金鑰直接取得完整台股代號、中文名稱與產業別)
+    try:
+        url = "https://finmindtrade.com"
+        res = requests.get(url, timeout=20).json()
+        if res.get("msg") == "success":
+            for item in res.get("data", []):
+                code = str(item.get("stock_id", "")).strip()
+                market = str(item.get("type", "")).strip()
+                # 只保留 4 碼純數字的上市(twse)與上櫃(tpex)普通股，排除 ETF 與權證
+                if len(code) == 4 and code.isdigit() and not code.startswith("00"):
+                    if market == "twse":
+                        ticker = code + ".TW"
+                    elif market == "tpex":
+                        ticker = code + ".TWO"
+                    else:
+                        continue
+                    name = str(item.get("stock_name", "")).strip()
+                    ind = str(item.get("industry_category", "其他")).strip()
+                    stock_dict[ticker] = {"name": name, "industry": ind}
+    except Exception:
+        pass
     return stock_dict
 
 def check_long_term_conditions(daily_df):
@@ -207,3 +175,45 @@ with tab1:
                 st.dataframe(df_res, use_container_width=True, hide_index=True)
                 st.session_state["watch_list_str"] = ", ".join(df_res["股票代號"].tolist())
                 st.session_state["last_screen_df"] = df_res
+            else:
+                st.warning("今日盤後沒有 100% 同時符合上述所有嚴格條件的 150 元以下股票。")
+    if "last_screen_df" in st.session_state:
+        st.write("### 📋 最新盤後海選清單（全部條件 100% 符合）")
+        st.dataframe(st.session_state["last_screen_df"], use_container_width=True, hide_index=True)
+
+with tab2:
+    st.subheader("🔍 盤中即時短線共振掃描 (最多監控15檔)")
+    stock_input = st.text_area(
+        "目前監控名單 (執行完分頁1海選會自動帶入，也可手動修改)：",
+        value=st.session_state["watch_list_str"],
+        height=80
+    )
+    st.session_state["watch_list_str"] = stock_input
+    watch_list = [s.strip() for s in stock_input.split(",") if s.strip()][:15]
+    if st.button("⚡ 立即掃描這 15 檔短線訊號", type="primary"):
+        results = []
+        progress_bar = st.progress(0)
+        stock_info = get_all_tw_stocks()
+        for idx, ticker in enumerate(watch_list):
+            is_match, msg = check_intraday_signals(ticker)
+            info = stock_info.get(ticker, {"name": "-", "industry": "-"})
+            results.append({
+                "股票代號": ticker,
+                "公司名稱": info["name"],
+                "產業類別": info["industry"],
+                "是否完全符合": "✅ 符合" if is_match else "❌ 等待中",
+                "短線達成狀態": msg
+            })
+            progress_bar.progress((idx + 1) / len(watch_list))
+        st.dataframe(pd.DataFrame(results), use_container_width=True, hide_index=True)
+
+    st.divider()
+    st.subheader("📊 個股多週期技術分析圖表")
+    col1, col2 = st.columns(2)
+    with col1:
+        selected_stock = st.selectbox("選擇要看圖的股票", watch_list if watch_list else ["2303.TW"])
+    with col2:
+        timeframe_map = {
+            "1分鐘": ("1m", "5d"),
+            "5分鐘": ("5m", "1mo"),
+            "15分鐘": ("15m", "1mo"),
