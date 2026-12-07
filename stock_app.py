@@ -2,7 +2,8 @@ import streamlit as st
 import pandas as pd
 import requests
 import urllib3
-import io
+import re
+import json
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
@@ -41,25 +42,44 @@ def get_tw_market():
         pass
     return info
 
-# --- 100% 免封鎖全球金融歷史CSV資料庫 (一次抓10年完整日K，速度極快) ---
-@st.cache_data(ttl=3600)
-def fetch_stooq_history(code):
+# --- 100% 暢通台灣本土數據源：直接抓取 Yahoo 奇摩股市台灣官網技術分析 JSON ---
+@st.cache_data(ttl=600)
+def fetch_tw_yahoo_history(code, mkt, tf="日線"):
     c_code = code.split(".")[0].strip()
-    url = f"https://stooq.com{c_code}.tw&i=d"
-    headers = {"User-Agent": "Mozilla/5.0"}
-    try:
-        res = requests.get(url, headers=headers, timeout=8)
-        if res.status_code != 200 or "No data" in res.text or len(res.text) < 100:
-            return None
-        df = pd.read_csv(io.StringIO(res.text))
-        if df.empty or "Close" not in df.columns:
-            return None
-        df["Date"] = pd.to_datetime(df["Date"])
-        df = df.set_index("Date").sort_index()
-        df = df[["Open", "High", "Low", "Close", "Volume"]].dropna()
-        return df if len(df) >= 30 else None
-    except Exception:
-        return None
+    suffix = ".TW" if mkt == "上市" else ".TWO"
+    # 對應奇摩股市 K 線週期參數 (d=日, w=週, m=月, 60m=60分, 15m=15分, 5m=5分, 1m=1分)
+    tf_code = {"1分鐘":"1m","5分鐘":"5m","15分鐘":"15m","60分鐘":"60m","日線":"d","週線":"w","月線":"m"}.get(tf, "d")
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    
+    for sfx in ([suffix, ".TWO" if suffix==".TW" else ".TW"]):
+        try:
+            url = f"https://yahoo.net{tf_code}&mkt=10&sym={c_code}{sfx}"
+            res = requests.get(url, headers=headers, timeout=8)
+            if res.status_code != 200 or '"ta":[' not in res.text:
+                continue
+            # 擷取 JSONP 括號內的純 JSON
+            json_str = res.text[res.text.find("(")+1 : res.text.rfind(")")]
+            data = json.loads(json_str)
+            ta_list = data.get("ta", [])
+            if not ta_list or len(ta_list) < 20:
+                continue
+            
+            rows = []
+            for item in ta_list:
+                t_str = str(item.get("t", ""))
+                if len(t_str) == 8:
+                    dt = f"{t_str[:4]}-{t_str[4:6]}-{t_str[6:8]}"
+                elif len(t_str) == 12:
+                    dt = f"{t_str[:4]}-{t_str[4:6]}-{t_str[6:8]} {t_str[8:10]}:{t_str[10:12]}"
+                else:
+                    continue
+                rows.append([dt, float(item["o"]), float(item["h"]), float(item["l"]), float(item["c"]), float(item.get("v", 0))])
+            
+            df = pd.DataFrame(rows, columns=["Date","Open","High","Low","Close","Volume"]).set_index("Date")
+            return df
+        except Exception:
+            continue
+    return None
 
 def add_indicators(df):
     if df is None or len(df) < 15: return None
@@ -72,15 +92,6 @@ def add_indicators(df):
     df["MACD_HIST"] = df["MACD_LINE"] - df["MACD_SIGNAL"]
     return df
 
-def get_tf_df(code, tf):
-    df = fetch_stooq_history(code)
-    if df is None or df.empty: return None
-    if tf == "週線":
-        df = df.resample("W-FRI").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna()
-    elif tf == "月線":
-        df = df.resample("ME").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna()
-    return add_indicators(df)
-
 mkt_dict = get_tw_market()
 tab1, tab2 = st.tabs(["🌅 1. 彈性條件海選", "📊 2. 個股多週期技術圖表"])
 
@@ -92,14 +103,14 @@ with tab1:
     c4 = st.checkbox("④ 月線均線多頭 + MACD快慢線 > 0 + 柱狀體連2紅", value=True)
 
     scodes = sorted(mkt_dict.keys(), key=lambda x: mkt_dict[x]["vol"], reverse=True)
-    cnt = st.slider("掃描成交量前 N 檔熱門股 (Stooq高速引擎，建議 100~300 檔)", 50, min(500, max(100, len(scodes))), 150, step=50)
+    cnt = st.slider("掃描成交量前 N 檔熱門股 (台灣本土高速介面，建議 100~300 檔)", 50, min(500, max(100, len(scodes))), 150, step=50)
     
     if st.button("🚀 開始執行海選", type="primary"):
         passed, valid_data_count, pbar, stxt = [], 0, st.progress(0), st.empty()
         for i, code in enumerate(scodes[:cnt]):
             m = mkt_dict[code]
             stxt.text(f"正在掃描 {code} {m['name']} ({i+1}/{cnt})...")
-            raw_d = fetch_stooq_history(code)
+            raw_d = fetch_tw_yahoo_history(code, m["mkt"], "日線")
             if raw_d is None or len(raw_d) < 62:
                 pbar.progress((i+1)/cnt)
                 continue
@@ -109,15 +120,17 @@ with tab1:
             if c1 and not (dd["MA5"].iloc[-1] > dd["MA20"].iloc[-1] > dd["MA60"].iloc[-1]): ok = False
             if ok and c2 and not (dd["MACD_HIST"].iloc[-1] > 0 and dd["MACD_HIST"].iloc[-1] > dd["MACD_HIST"].iloc[-2]): ok = False
             if ok and c3:
-                dw = add_indicators(raw_d.resample("W-FRI").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna())
+                raw_w = fetch_tw_yahoo_history(code, m["mkt"], "週線")
+                dw = add_indicators(raw_w)
                 if dw is None or len(dw)<62 or not (dw["MA5"].iloc[-1]>dw["MA20"].iloc[-1]>dw["MA60"].iloc[-1] and dw["MACD_LINE"].iloc[-1]>0 and dw["MACD_SIGNAL"].iloc[-1]>0 and dw["MACD_HIST"].iloc[-1]>0 and dw["MACD_HIST"].iloc[-1]>dw["MACD_HIST"].iloc[-2]):
                     ok = False
             if ok and c4:
-                dm = add_indicators(raw_d.resample("ME").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna())
+                raw_m = fetch_tw_yahoo_history(code, m["mkt"], "月線")
+                dm = add_indicators(raw_m)
                 if dm is None or len(dm)<62 or not (dm["MA5"].iloc[-1]>dm["MA20"].iloc[-1]>dm["MA60"].iloc[-1] and dm["MACD_LINE"].iloc[-1]>0 and dm["MACD_SIGNAL"].iloc[-1]>0 and dm["MACD_HIST"].iloc[-1]>0 and dm["MACD_HIST"].iloc[-2]>0):
                     ok = False
             if ok:
-                passed.append({"代號":code, "名稱":m["name"], "產業":m["ind"], "收盤價":round(float(dd["Close"].iloc[-1]),2), "成交量(張)":int(dd["Volume"].iloc[-1]//1000)})
+                passed.append({"代號":code, "名稱":m["name"], "產業":m["ind"], "收盤價":round(float(dd["Close"].iloc[-1]),2), "成交量(張)":int(dd["Volume"].iloc[-1])})
             pbar.progress((i+1)/cnt)
         stxt.text(f"✅ 海選完成！(成功讀取 {valid_data_count}/{cnt} 檔歷史數據)")
         if passed:
@@ -134,12 +147,12 @@ with tab2:
     w_list = [x.split(".")[0].strip() for x in s_in.split(",") if x.strip()]
     
     sel_c = st.selectbox("選擇看圖股票", w_list if w_list else ["2317"], format_func=lambda x: f"{x} {mkt_dict.get(x,{}).get('name','')} ({mkt_dict.get(x,{}).get('ind','')})")
-    sel_tf = st.selectbox("選擇K線週期", ["日線", "週線", "月線"], index=0)
+    sel_tf = st.selectbox("選擇K線週期", ["1分鐘", "5分鐘", "15分鐘", "60分鐘", "日線", "週線", "月線"], index=4)
     
-    cdf = get_tf_df(sel_c, sel_tf)
+    raw_chart = fetch_tw_yahoo_history(sel_c, mkt_dict.get(sel_c,{}).get("mkt","上市"), sel_tf)
+    cdf = add_indicators(raw_chart)
     if cdf is not None and not cdf.empty:
         pdf = cdf.tail(100).copy()
-        pdf.index = pdf.index.strftime("%Y-%m-%d")
         fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.03, row_heights=[0.6,0.2,0.2])
         fig.add_trace(go.Candlestick(x=pdf.index, open=pdf["Open"], high=pdf["High"], low=pdf["Low"], close=pdf["Close"], name="K線", increasing_line_color="red", decreasing_line_color="green"), row=1, col=1)
         for col, nm, clr, w, dsh in [("MA5","5MA","orange",1,"solid"),("MA10","10MA","blue",1,"solid"),("MA20","20MA(布林中)","purple",1.5,"solid"),("MA60","60MA","brown",1.5,"solid"),("BB_UPPER","布林上軌","gray",1,"dot"),("BB_LOWER","布林下軌","gray",1,"dot")]:
