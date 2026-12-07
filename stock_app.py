@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 import requests
 import urllib3
-from datetime import datetime
+import io
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
@@ -27,56 +27,39 @@ def get_tw_market():
     headers = {"User-Agent": "Mozilla/5.0"}
     try:
         for url, mkt in [("https://twse.com.tw","上市"), ("https://tpex.org.tw","上櫃")]:
-            for item in requests.get(url, headers=headers, timeout=5, verify=False).json():
+            for item in requests.get(url, headers=headers, timeout=6, verify=False).json():
                 c = str(item.get("公司代號","")).strip()
                 if len(c)==4 and c.isdigit():
                     info[c] = {"name":str(item.get("公司簡稱",c)).strip(), "ind":IND_MAP.get(str(item.get("產業別","")).strip().zfill(2),"其他"), "mkt":mkt, "vol":1000}
     except Exception:
         pass
     try:
-        for item in requests.get("https://twse.com.tw", headers=headers, timeout=5, verify=False).json():
+        for item in requests.get("https://twse.com.tw", headers=headers, timeout=6, verify=False).json():
             c = str(item.get("Code","")).strip()
             if c in info: info[c]["vol"] = int(float(str(item.get("TradeVolume","0")).replace(",",""))//1000)
     except Exception:
         pass
     return info
 
-# --- 100% 穩定公式：直接抓取證交所/櫃買中心官方歷史日K (永不封鎖) ---
+# --- 100% 免封鎖全球金融歷史CSV資料庫 (一次抓10年完整日K，速度極快) ---
 @st.cache_data(ttl=3600)
-def fetch_twse_history(code, mkt, months_back=6):
+def fetch_stooq_history(code):
     c_code = code.split(".")[0].strip()
+    url = f"https://stooq.com{c_code}.tw&i=d"
     headers = {"User-Agent": "Mozilla/5.0"}
-    now = datetime.now()
-    rows = []
-    for m in range(months_back):
-        yr = now.year + (now.month - 1 - m) // 12
-        mo = (now.month - 1 - m) % 12 + 1
-        date_str = f"{yr}{mo:02d}01"
-        try:
-            if mkt == "上市":
-                url = f"https://twse.com.tw{date_str}&stockNo={c_code}"
-                res = requests.get(url, headers=headers, timeout=5, verify=False).json()
-                if res.get("stat") == "OK":
-                    for r in res.get("data", []):
-                        dp = r[0].split("/")
-                        dt = f"{int(dp[0])+1911}-{dp[1]}-{dp[2]}"
-                        rows.append([dt, float(r[3].replace(",","")), float(r[4].replace(",","")), float(r[5].replace(",","")), float(r[6].replace(",","")), float(r[1].replace(",",""))])
-            else:
-                roc_str = f"{yr-1911}/{mo:02d}"
-                url = f"https://tpex.org.tw{roc_str}&stkno={c_code}"
-                res = requests.get(url, headers=headers, timeout=5, verify=False).json()
-                for r in res.get("aaData", []):
-                    dp = r[0].split("/")
-                    dt = f"{int(dp[0])+1911}-{dp[1]}-{dp[2]}"
-                    rows.append([dt, float(r[3].replace(",","")), float(r[4].replace(",","")), float(r[5].replace(",","")), float(r[6].replace(",","")), float(r[1].replace(",",""))*1000])
-        except Exception:
-            continue
-    if not rows:
+    try:
+        res = requests.get(url, headers=headers, timeout=8)
+        if res.status_code != 200 or "No data" in res.text or len(res.text) < 100:
+            return None
+        df = pd.read_csv(io.StringIO(res.text))
+        if df.empty or "Close" not in df.columns:
+            return None
+        df["Date"] = pd.to_datetime(df["Date"])
+        df = df.set_index("Date").sort_index()
+        df = df[["Open", "High", "Low", "Close", "Volume"]].dropna()
+        return df if len(df) >= 30 else None
+    except Exception:
         return None
-    df = pd.DataFrame(rows, columns=["Date","Open","High","Low","Close","Volume"])
-    df["Date"] = pd.to_datetime(df["Date"])
-    df = df.drop_duplicates("Date").set_index("Date").sort_index()
-    return df
 
 def add_indicators(df):
     if df is None or len(df) < 15: return None
@@ -89,10 +72,8 @@ def add_indicators(df):
     df["MACD_HIST"] = df["MACD_LINE"] - df["MACD_SIGNAL"]
     return df
 
-def get_tf_df(code, mkt, tf):
-    # 若看月線或週線抓 62 個月 (算月60MA)，看日線只需抓 6 個月 (秒開)
-    m_back = 62 if tf in ["週線", "月線"] else 6
-    df = fetch_twse_history(code, mkt, m_back)
+def get_tf_df(code, tf):
+    df = fetch_stooq_history(code)
     if df is None or df.empty: return None
     if tf == "週線":
         df = df.resample("W-FRI").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna()
@@ -104,25 +85,25 @@ mkt_dict = get_tw_market()
 tab1, tab2 = st.tabs(["🌅 1. 彈性條件海選", "📊 2. 個股多週期技術圖表"])
 
 with tab1:
-    st.subheader("彈性多頭條件海選 (選不到股時可取消勾選放寬條件)")
+    st.subheader("彈性多頭條件海選 (可自由勾選或取消放寬條件)")
     c1 = st.checkbox("① 日線均線多頭 (5MA > 20MA > 60MA)", value=True)
     c2 = st.checkbox("② 日線 MACD 柱狀體 > 0 且較前日上升", value=True)
     c3 = st.checkbox("③ 週線均線多頭 + MACD快慢線 > 0 且柱狀體上升", value=True)
     c4 = st.checkbox("④ 月線均線多頭 + MACD快慢線 > 0 + 柱狀體連2紅", value=True)
 
     scodes = sorted(mkt_dict.keys(), key=lambda x: mkt_dict[x]["vol"], reverse=True)
-    cnt = st.slider("掃描成交量前 N 檔熱門股 (因逐檔向證交所抓資料，建議選 30~80 檔)", 20, 150, 40, step=10)
+    cnt = st.slider("掃描成交量前 N 檔熱門股 (Stooq高速引擎，建議 100~300 檔)", 50, min(500, max(100, len(scodes))), 150, step=50)
     
     if st.button("🚀 開始執行海選", type="primary"):
-        passed, pbar, stxt = [], st.progress(0), st.empty()
-        need_months = 62 if (c3 or c4) else 5
+        passed, valid_data_count, pbar, stxt = [], 0, st.progress(0), st.empty()
         for i, code in enumerate(scodes[:cnt]):
             m = mkt_dict[code]
-            stxt.text(f"正在精算 {code} {m['name']} ({i+1}/{cnt})...")
-            raw_d = fetch_twse_history(code, m["mkt"], need_months)
+            stxt.text(f"正在掃描 {code} {m['name']} ({i+1}/{cnt})...")
+            raw_d = fetch_stooq_history(code)
             if raw_d is None or len(raw_d) < 62:
                 pbar.progress((i+1)/cnt)
                 continue
+            valid_data_count += 1
             dd = add_indicators(raw_d.copy())
             ok = True
             if c1 and not (dd["MA5"].iloc[-1] > dd["MA20"].iloc[-1] > dd["MA60"].iloc[-1]): ok = False
@@ -138,14 +119,14 @@ with tab1:
             if ok:
                 passed.append({"代號":code, "名稱":m["name"], "產業":m["ind"], "收盤價":round(float(dd["Close"].iloc[-1]),2), "成交量(張)":int(dd["Volume"].iloc[-1]//1000)})
             pbar.progress((i+1)/cnt)
-        stxt.text("✅ 海選完成！")
+        stxt.text(f"✅ 海選完成！(成功讀取 {valid_data_count}/{cnt} 檔歷史數據)")
         if passed:
             df_r = pd.DataFrame(passed).sort_values(by="成交量(張)", ascending=False)
             st.success(f"共篩出 {len(df_r)} 檔符合勾選條件的股票（已同步至分頁 2 看盤選單）：")
             st.dataframe(df_r, use_container_width=True, hide_index=True)
             st.session_state["watch_list_str"] = ", ".join(df_r["代號"].tolist())
         else:
-            st.warning("目前勾選條件下無符合標的，請試著取消勾選上方條件 ③ 或 ④ 再重新海選！")
+            st.warning(f"在成功讀取的 {valid_data_count} 檔股票中，目前勾選條件下無符合標的，請試著減少勾選條件或調高掃描檔數！")
 
 with tab2:
     s_in = st.text_area("自選看盤名單 (輸入4碼代號，逗號隔開)：", value=st.session_state["watch_list_str"], height=70)
@@ -155,9 +136,7 @@ with tab2:
     sel_c = st.selectbox("選擇看圖股票", w_list if w_list else ["2317"], format_func=lambda x: f"{x} {mkt_dict.get(x,{}).get('name','')} ({mkt_dict.get(x,{}).get('ind','')})")
     sel_tf = st.selectbox("選擇K線週期", ["日線", "週線", "月線"], index=0)
     
-    with st.spinner("正在從台灣證交所讀取官方K線數據..."):
-        cdf = get_tf_df(sel_c, mkt_dict.get(sel_c,{}).get("mkt","上市"), sel_tf)
-        
+    cdf = get_tf_df(sel_c, sel_tf)
     if cdf is not None and not cdf.empty:
         pdf = cdf.tail(100).copy()
         pdf.index = pdf.index.strftime("%Y-%m-%d")
@@ -165,3 +144,11 @@ with tab2:
         fig.add_trace(go.Candlestick(x=pdf.index, open=pdf["Open"], high=pdf["High"], low=pdf["Low"], close=pdf["Close"], name="K線", increasing_line_color="red", decreasing_line_color="green"), row=1, col=1)
         for col, nm, clr, w, dsh in [("MA5","5MA","orange",1,"solid"),("MA10","10MA","blue",1,"solid"),("MA20","20MA(布林中)","purple",1.5,"solid"),("MA60","60MA","brown",1.5,"solid"),("BB_UPPER","布林上軌","gray",1,"dot"),("BB_LOWER","布林下軌","gray",1,"dot")]:
             fig.add_trace(go.Scatter(x=pdf.index, y=pdf[col], name=nm, line=dict(color=clr,width=w,dash=dsh)), row=1, col=1)
+        fig.add_trace(go.Bar(x=pdf.index, y=pdf["Volume"], name="成交量", marker_color=["red" if c>=o else "green" for c,o in zip(pdf["Close"],pdf["Open"])]), row=2, col=1)
+        fig.add_trace(go.Bar(x=pdf.index, y=pdf["MACD_HIST"], name="MACD柱", marker_color=["red" if v>=0 else "green" for v in pdf["MACD_HIST"]]), row=3, col=1)
+        fig.add_trace(go.Scatter(x=pdf.index, y=pdf["MACD_LINE"], name="快線", line=dict(color="orange",width=1.2)), row=3, col=1)
+        fig.add_trace(go.Scatter(x=pdf.index, y=pdf["MACD_SIGNAL"], name="慢線", line=dict(color="blue",width=1.2)), row=3, col=1)
+        fig.update_layout(height=800, xaxis_rangeslider_visible=False, template="plotly_white", margin=dict(l=10,r=10,t=30,b=10))
+        st.plotly_chart(fig, use_container_width=True)
+    else:
+        st.error("無法取得該檔歷史資料，請確認代號是否正確")
