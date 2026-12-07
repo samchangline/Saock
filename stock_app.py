@@ -2,86 +2,109 @@ import streamlit as st
 import pandas as pd
 import requests
 import urllib3
-import re
-import json
+from datetime import datetime
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-st.set_page_config(layout="wide", page_title="台股多週期海選與看盤")
+st.set_page_config(layout="wide", page_title="台股官方數據海選與看盤")
 st.title("📈 台股多週期海選與看盤系統")
 
 if "watch_list_str" not in st.session_state:
-    st.session_state["watch_list_str"] = "2317, 2330, 2303, 2881, 2603, 3231, 2356, 2454, 2382, 2882"
+    st.session_state["watch_list_str"] = "2330, 2317, 2303, 2881, 2603, 3231, 2356, 2454, 2382, 2882"
 
 IND_MAP = {"01":"水泥","02":"食品","03":"塑膠","04":"紡織","05":"電機","06":"電器","10":"鋼鐵","11":"橡膠","12":"汽車","14":"營造","15":"航運","16":"觀光","17":"金融","18":"百貨","21":"化學","22":"生技","24":"半導體","25":"電腦週邊","26":"光電","27":"通信網路","28":"電子零組件","29":"電子通路","30":"資訊服務","31":"其他電子"}
 
-@st.cache_data(ttl=86400)
-def get_tw_market():
-    info = {
-        "2317":{"name":"鴻海","ind":"其他電子","mkt":"上市","vol":70000}, "2330":{"name":"台積電","ind":"半導體","mkt":"上市","vol":55000},
-        "2303":{"name":"聯電","ind":"半導體","mkt":"上市","vol":50000}, "2881":{"name":"富邦金","ind":"金融","mkt":"上市","vol":40000},
-        "2603":{"name":"長榮","ind":"航運","mkt":"上市","vol":45000}, "3231":{"name":"緯創","ind":"電腦週邊","mkt":"上市","vol":60000},
-        "2356":{"name":"英業達","ind":"電腦週邊","mkt":"上市","vol":35000}, "2454":{"name":"聯發科","ind":"半導體","mkt":"上市","vol":15000},
-        "2382":{"name":"廣達","ind":"電腦週邊","mkt":"上市","vol":30000}, "2882":{"name":"國泰金","ind":"金融","mkt":"上市","vol":38000}
-    }
+# --- 1. 100% 暢通：台灣證交所/櫃買官方 OpenAPI 全市場總表 (1次連線抓全市場1800檔) ---
+@st.cache_data(ttl=1800)
+def get_twse_all_market():
+    info = {}
     headers = {"User-Agent": "Mozilla/5.0"}
+    # 上市公司基本資料
     try:
-        for url, mkt in [("https://twse.com.tw","上市"), ("https://tpex.org.tw","上櫃")]:
-            for item in requests.get(url, headers=headers, timeout=6, verify=False).json():
-                c = str(item.get("公司代號","")).strip()
-                if len(c)==4 and c.isdigit():
-                    info[c] = {"name":str(item.get("公司簡稱",c)).strip(), "ind":IND_MAP.get(str(item.get("產業別","")).strip().zfill(2),"其他"), "mkt":mkt, "vol":1000}
+        for item in requests.get("https://twse.com.tw", headers=headers, timeout=8, verify=False).json():
+            c = str(item.get("公司代號","")).strip()
+            if len(c)==4 and c.isdigit():
+                info[c] = {"name":str(item.get("公司簡稱",c)).strip(), "ind":IND_MAP.get(str(item.get("產業別","")).strip().zfill(2),"其他"), "mkt":"上市", "open":0.0, "high":0.0, "low":0.0, "close":0.0, "change":0.0, "vol":0}
     except Exception:
         pass
+    # 上櫃公司基本資料
     try:
-        for item in requests.get("https://twse.com.tw", headers=headers, timeout=6, verify=False).json():
+        for item in requests.get("https://tpex.org.tw", headers=headers, timeout=8, verify=False).json():
+            c = str(item.get("公司代號","")).strip()
+            if len(c)==4 and c.isdigit():
+                info[c] = {"name":str(item.get("公司簡稱",c)).strip(), "ind":IND_MAP.get(str(item.get("產業別","")).strip().zfill(2),"其他"), "mkt":"上櫃", "open":0.0, "high":0.0, "low":0.0, "close":0.0, "change":0.0, "vol":0}
+    except Exception:
+        pass
+    # 上市每日全市場收盤行情總表
+    try:
+        for item in requests.get("https://twse.com.tw", headers=headers, timeout=8, verify=False).json():
             c = str(item.get("Code","")).strip()
-            if c in info: info[c]["vol"] = int(float(str(item.get("TradeVolume","0")).replace(",",""))//1000)
+            if c in info:
+                try:
+                    info[c]["open"] = float(str(item.get("OpeningPrice","0")).replace(",",""))
+                    info[c]["high"] = float(str(item.get("HighestPrice","0")).replace(",",""))
+                    info[c]["low"] = float(str(item.get("LowestPrice","0")).replace(",",""))
+                    info[c]["close"] = float(str(item.get("ClosingPrice","0")).replace(",",""))
+                    info[c]["change"] = float(str(item.get("Change","0")).replace(",","").replace("+",""))
+                    info[c]["vol"] = int(float(str(item.get("TradeVolume","0")).replace(",",""))//1000)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    # 上櫃每日全市場收盤行情總表
+    try:
+        for item in requests.get("https://tpex.org.tw", headers=headers, timeout=8, verify=False).json():
+            c = str(item.get("SecuritiesCompanyCode","")).strip()
+            if c in info:
+                try:
+                    info[c]["open"] = float(str(item.get("Open","0")).replace(",",""))
+                    info[c]["high"] = float(str(item.get("High","0")).replace(",",""))
+                    info[c]["low"] = float(str(item.get("Low","0")).replace(",",""))
+                    info[c]["close"] = float(str(item.get("Close","0")).replace(",",""))
+                    info[c]["change"] = float(str(item.get("Change","0")).replace(",","").replace("+",""))
+                    info[c]["vol"] = int(float(str(item.get("TradingShares","0")).replace(",",""))//1000)
+                except Exception:
+                    pass
     except Exception:
         pass
     return info
 
-# --- 100% 暢通台灣本土數據源：直接抓取 Yahoo 奇摩股市台灣官網技術分析 JSON ---
-@st.cache_data(ttl=600)
-def fetch_tw_yahoo_history(code, mkt, tf="日線"):
+# --- 2. 抓取單一股票官方歷史日K (僅在看圖與精選時單檔呼叫，100%不被限流) ---
+@st.cache_data(ttl=3600)
+def fetch_single_official_kline(code, mkt, months_back=6):
     c_code = code.split(".")[0].strip()
-    suffix = ".TW" if mkt == "上市" else ".TWO"
-    # 對應奇摩股市 K 線週期參數 (d=日, w=週, m=月, 60m=60分, 15m=15分, 5m=5分, 1m=1分)
-    tf_code = {"1分鐘":"1m","5分鐘":"5m","15分鐘":"15m","60分鐘":"60m","日線":"d","週線":"w","月線":"m"}.get(tf, "d")
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    
-    for sfx in ([suffix, ".TWO" if suffix==".TW" else ".TW"]):
+    headers = {"User-Agent": "Mozilla/5.0"}
+    now = datetime.now()
+    rows = []
+    for m in range(months_back):
+        yr = now.year + (now.month - 1 - m) // 12
+        mo = (now.month - 1 - m) % 12 + 1
         try:
-            url = f"https://yahoo.net{tf_code}&mkt=10&sym={c_code}{sfx}"
-            res = requests.get(url, headers=headers, timeout=8)
-            if res.status_code != 200 or '"ta":[' not in res.text:
-                continue
-            # 擷取 JSONP 括號內的純 JSON
-            json_str = res.text[res.text.find("(")+1 : res.text.rfind(")")]
-            data = json.loads(json_str)
-            ta_list = data.get("ta", [])
-            if not ta_list or len(ta_list) < 20:
-                continue
-            
-            rows = []
-            for item in ta_list:
-                t_str = str(item.get("t", ""))
-                if len(t_str) == 8:
-                    dt = f"{t_str[:4]}-{t_str[4:6]}-{t_str[6:8]}"
-                elif len(t_str) == 12:
-                    dt = f"{t_str[:4]}-{t_str[4:6]}-{t_str[6:8]} {t_str[8:10]}:{t_str[10:12]}"
-                else:
-                    continue
-                rows.append([dt, float(item["o"]), float(item["h"]), float(item["l"]), float(item["c"]), float(item.get("v", 0))])
-            
-            df = pd.DataFrame(rows, columns=["Date","Open","High","Low","Close","Volume"]).set_index("Date")
-            return df
+            if mkt == "上市":
+                url = f"https://twse.com.tw{yr}{mo:02d}01&stockNo={c_code}"
+                res = requests.get(url, headers=headers, timeout=6, verify=False).json()
+                if res.get("stat") == "OK":
+                    for r in res.get("data", []):
+                        dp = r[0].split("/")
+                        dt = f"{int(dp[0])+1911}-{dp[1]}-{dp[2]}"
+                        rows.append([dt, float(r[3].replace(",","")), float(r[4].replace(",","")), float(r[5].replace(",","")), float(r[6].replace(",","")), float(r[1].replace(",",""))//1000])
+            else:
+                url = f"https://tpex.org.tw{yr-1911}/{mo:02d}&stkno={c_code}"
+                res = requests.get(url, headers=headers, timeout=6, verify=False).json()
+                for r in res.get("aaData", []):
+                    dp = r[0].split("/")
+                    dt = f"{int(dp[0])+1911}-{dp[1]}-{dp[2]}"
+                    rows.append([dt, float(r[3].replace(",","")), float(r[4].replace(",","")), float(r[5].replace(",","")), float(r[6].replace(",","")), float(r[1].replace(",",""))])
         except Exception:
             continue
-    return None
+    if not rows:
+        return None
+    df = pd.DataFrame(rows, columns=["Date","Open","High","Low","Close","Volume"])
+    df["Date"] = pd.to_datetime(df["Date"])
+    return df.drop_duplicates("Date").set_index("Date").sort_index()
 
-def add_indicators(df):
+def calc_ta(df):
     if df is None or len(df) < 15: return None
     cl = df["Close"]
     df["MA5"], df["MA10"], df["MA20"], df["MA60"] = cl.rolling(5).mean(), cl.rolling(10).mean(), cl.rolling(20).mean(), cl.rolling(60).mean()
@@ -92,76 +115,67 @@ def add_indicators(df):
     df["MACD_HIST"] = df["MACD_LINE"] - df["MACD_SIGNAL"]
     return df
 
-mkt_dict = get_tw_market()
-tab1, tab2 = st.tabs(["🌅 1. 彈性條件海選", "📊 2. 個股多週期技術圖表"])
+mkt_dict = get_twse_all_market()
+tab1, tab2 = st.tabs(["🌅 1. 全市場秒速海選 + 技術精選", "📊 2. 個股多週期技術圖表"])
 
 with tab1:
-    st.subheader("彈性多頭條件海選 (可自由勾選或取消放寬條件)")
-    c1 = st.checkbox("① 日線均線多頭 (5MA > 20MA > 60MA)", value=True)
-    c2 = st.checkbox("② 日線 MACD 柱狀體 > 0 且較前日上升", value=True)
-    c3 = st.checkbox("③ 週線均線多頭 + MACD快慢線 > 0 且柱狀體上升", value=True)
-    c4 = st.checkbox("④ 月線均線多頭 + MACD快慢線 > 0 + 柱狀體連2紅", value=True)
-
-    scodes = sorted(mkt_dict.keys(), key=lambda x: mkt_dict[x]["vol"], reverse=True)
-    cnt = st.slider("掃描成交量前 N 檔熱門股 (台灣本土高速介面，建議 100~300 檔)", 50, min(500, max(100, len(scodes))), 150, step=50)
+    st.subheader("第一階段：證交所官方全市場秒速初篩 (1秒掃描1800檔)")
+    min_vol = st.number_input("最低成交量門檻 (張)", min_value=500, max_value=50000, value=3000, step=500)
+    only_red = st.checkbox("僅挑選當日收紅K強勢股 (收盤價 > 開盤價 且 漲幅 > 0)", value=True)
     
-    if st.button("🚀 開始執行海選", type="primary"):
-        passed, valid_data_count, pbar, stxt = [], 0, st.progress(0), st.empty()
-        for i, code in enumerate(scodes[:cnt]):
-            m = mkt_dict[code]
-            stxt.text(f"正在掃描 {code} {m['name']} ({i+1}/{cnt})...")
-            raw_d = fetch_tw_yahoo_history(code, m["mkt"], "日線")
-            if raw_d is None or len(raw_d) < 62:
-                pbar.progress((i+1)/cnt)
-                continue
-            valid_data_count += 1
-            dd = add_indicators(raw_d.copy())
-            ok = True
-            if c1 and not (dd["MA5"].iloc[-1] > dd["MA20"].iloc[-1] > dd["MA60"].iloc[-1]): ok = False
-            if ok and c2 and not (dd["MACD_HIST"].iloc[-1] > 0 and dd["MACD_HIST"].iloc[-1] > dd["MACD_HIST"].iloc[-2]): ok = False
-            if ok and c3:
-                raw_w = fetch_tw_yahoo_history(code, m["mkt"], "週線")
-                dw = add_indicators(raw_w)
-                if dw is None or len(dw)<62 or not (dw["MA5"].iloc[-1]>dw["MA20"].iloc[-1]>dw["MA60"].iloc[-1] and dw["MACD_LINE"].iloc[-1]>0 and dw["MACD_SIGNAL"].iloc[-1]>0 and dw["MACD_HIST"].iloc[-1]>0 and dw["MACD_HIST"].iloc[-1]>dw["MACD_HIST"].iloc[-2]):
-                    ok = False
-            if ok and c4:
-                raw_m = fetch_tw_yahoo_history(code, m["mkt"], "月線")
-                dm = add_indicators(raw_m)
-                if dm is None or len(dm)<62 or not (dm["MA5"].iloc[-1]>dm["MA20"].iloc[-1]>dm["MA60"].iloc[-1] and dm["MACD_LINE"].iloc[-1]>0 and dm["MACD_SIGNAL"].iloc[-1]>0 and dm["MACD_HIST"].iloc[-1]>0 and dm["MACD_HIST"].iloc[-2]>0):
-                    ok = False
-            if ok:
-                passed.append({"代號":code, "名稱":m["name"], "產業":m["ind"], "收盤價":round(float(dd["Close"].iloc[-1]),2), "成交量(張)":int(dd["Volume"].iloc[-1])})
-            pbar.progress((i+1)/cnt)
-        stxt.text(f"✅ 海選完成！(成功讀取 {valid_data_count}/{cnt} 檔歷史數據)")
-        if passed:
-            df_r = pd.DataFrame(passed).sort_values(by="成交量(張)", ascending=False)
-            st.success(f"共篩出 {len(df_r)} 檔符合勾選條件的股票（已同步至分頁 2 看盤選單）：")
-            st.dataframe(df_r, use_container_width=True, hide_index=True)
-            st.session_state["watch_list_str"] = ", ".join(df_r["代號"].tolist())
-        else:
-            st.warning(f"在成功讀取的 {valid_data_count} 檔股票中，目前勾選條件下無符合標的，請試著減少勾選條件或調高掃描檔數！")
+    # 從官方全市場總表瞬間過濾出強勢活躍股
+    cands = []
+    for code, m in mkt_dict.items():
+        if m["close"] > 0 and m["vol"] >= min_vol:
+            if not only_red or (m["close"] > m["open"] and m["change"] > 0):
+                cands.append({"代號":code, "名稱":m["name"], "產業":m["ind"], "市場":m["mkt"], "收盤價":m["close"], "漲跌":m["change"], "成交量(張)":m["vol"]})
+    
+    df_cands = pd.DataFrame(cands).sort_values(by="成交量(張)", ascending=False) if cands else pd.DataFrame()
+    st.info(f"📊 官方全市場即時統計：共有 **{len(df_cands)}** 檔符合上述量價初篩條件（已自動同步前 20 檔至分頁 2 看盤選單）")
+    
+    if not df_cands.empty:
+        st.session_state["watch_list_str"] = ", ".join(df_cands["代號"].head(20).tolist())
+        st.dataframe(df_cands.head(30), use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.subheader("第二階段：針對前 15 大熱門強勢股進行「均線與MACD」技術精算")
+        c_ma = st.checkbox("① 日線均線多頭排列 (5MA > 20MA > 60MA)", value=True)
+        c_macd = st.checkbox("② 日線 MACD 柱狀體 > 0 且較前日上升", value=True)
+        
+        if st.button("🚀 執行前 15 檔技術指標精算", type="primary"):
+            top15 = df_cands.head(15)
+            final_list, pbar = [], st.progress(0)
+            for idx, row in enumerate(top15.itertuples()):
+                kdf = calc_ta(fetch_single_official_kline(row.代號, row.市場, months_back=5))
+                if kdf is not None and len(kdf) >= 60:
+                    ok = True
+                    if c_ma and not (kdf["MA5"].iloc[-1] > kdf["MA20"].iloc[-1] > kdf["MA60"].iloc[-1]): ok = False
+                    if ok and c_macd and not (kdf["MACD_HIST"].iloc[-1] > 0 and kdf["MACD_HIST"].iloc[-1] > kdf["MACD_HIST"].iloc[-2]): ok = False
+                    if ok:
+                        final_list.append({"代號":row.代號, "名稱":row.名稱, "產業":row.產業, "收盤價":row.收盤價, "成交量(張)":row._7})
+                pbar.progress((idx + 1) / len(top15))
+            if final_list:
+                st.success(f"🔥 精選出 {len(final_list)} 檔完全符合技術面多頭條件的標的：")
+                st.dataframe(pd.DataFrame(final_list), use_container_width=True, hide_index=True)
+                st.session_state["watch_list_str"] = ", ".join([x["代號"] for x in final_list])
+            else:
+                st.warning("前 15 檔中暫無同時符合勾選條件的標的，可試著取消勾選其中一項條件再試。")
 
 with tab2:
     s_in = st.text_area("自選看盤名單 (輸入4碼代號，逗號隔開)：", value=st.session_state["watch_list_str"], height=70)
     st.session_state["watch_list_str"] = s_in
     w_list = [x.split(".")[0].strip() for x in s_in.split(",") if x.strip()]
     
-    sel_c = st.selectbox("選擇看圖股票", w_list if w_list else ["2317"], format_func=lambda x: f"{x} {mkt_dict.get(x,{}).get('name','')} ({mkt_dict.get(x,{}).get('ind','')})")
-    sel_tf = st.selectbox("選擇K線週期", ["1分鐘", "5分鐘", "15分鐘", "60分鐘", "日線", "週線", "月線"], index=4)
+    sel_c = st.selectbox("選擇看圖股票", w_list if w_list else ["2330"], format_func=lambda x: f"{x} {mkt_dict.get(x,{}).get('name','')} ({mkt_dict.get(x,{}).get('ind','')})")
+    sel_tf = st.selectbox("選擇K線週期", ["日線", "週線", "月線"], index=0)
     
-    raw_chart = fetch_tw_yahoo_history(sel_c, mkt_dict.get(sel_c,{}).get("mkt","上市"), sel_tf)
-    cdf = add_indicators(raw_chart)
-    if cdf is not None and not cdf.empty:
-        pdf = cdf.tail(100).copy()
-        fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.03, row_heights=[0.6,0.2,0.2])
-        fig.add_trace(go.Candlestick(x=pdf.index, open=pdf["Open"], high=pdf["High"], low=pdf["Low"], close=pdf["Close"], name="K線", increasing_line_color="red", decreasing_line_color="green"), row=1, col=1)
-        for col, nm, clr, w, dsh in [("MA5","5MA","orange",1,"solid"),("MA10","10MA","blue",1,"solid"),("MA20","20MA(布林中)","purple",1.5,"solid"),("MA60","60MA","brown",1.5,"solid"),("BB_UPPER","布林上軌","gray",1,"dot"),("BB_LOWER","布林下軌","gray",1,"dot")]:
-            fig.add_trace(go.Scatter(x=pdf.index, y=pdf[col], name=nm, line=dict(color=clr,width=w,dash=dsh)), row=1, col=1)
-        fig.add_trace(go.Bar(x=pdf.index, y=pdf["Volume"], name="成交量", marker_color=["red" if c>=o else "green" for c,o in zip(pdf["Close"],pdf["Open"])]), row=2, col=1)
-        fig.add_trace(go.Bar(x=pdf.index, y=pdf["MACD_HIST"], name="MACD柱", marker_color=["red" if v>=0 else "green" for v in pdf["MACD_HIST"]]), row=3, col=1)
-        fig.add_trace(go.Scatter(x=pdf.index, y=pdf["MACD_LINE"], name="快線", line=dict(color="orange",width=1.2)), row=3, col=1)
-        fig.add_trace(go.Scatter(x=pdf.index, y=pdf["MACD_SIGNAL"], name="慢線", line=dict(color="blue",width=1.2)), row=3, col=1)
-        fig.update_layout(height=800, xaxis_rangeslider_visible=False, template="plotly_white", margin=dict(l=10,r=10,t=30,b=10))
-        st.plotly_chart(fig, use_container_width=True)
-    else:
-        st.error("無法取得該檔歷史資料，請確認代號是否正確")
+    m_back = 62 if sel_tf in ["週線", "月線"] else 6
+    with st.spinner("正在從台灣證交所讀取官方歷史K線..."):
+        raw_df = fetch_single_official_kline(sel_c, mkt_dict.get(sel_c,{}).get("mkt","上市"), m_back)
+        if raw_df is not None:
+            if sel_tf == "週線":
+                raw_df = raw_df.resample("W-FRI").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna()
+            elif sel_tf == "月線":
+                raw_df = raw_df.resample("ME").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna()
+        cdf = calc_ta(raw_df)
+        
