@@ -55,8 +55,7 @@ def get_tw_chinese_dict():
     return zh_dict
 
 def get_stock_meta(ticker, zh_dict):
-    if ticker in zh_dict:
-        return zh_dict[ticker]
+    if ticker in zh_dict: return zh_dict[ticker]
     try:
         info = yf.Ticker(ticker).info
         name = info.get("shortName") or info.get("longName") or ticker
@@ -66,8 +65,7 @@ def get_stock_meta(ticker, zh_dict):
         return ticker, "其他產業"
 
 def generate_tw_candidates(zh_dict):
-    if len(zh_dict) > 500:
-        return list(zh_dict.keys())
+    if len(zh_dict) > 500: return list(zh_dict.keys())
     prefixes = list(range(11, 18)) + list(range(20, 38)) + [41, 45, 47, 49, 52, 53, 54, 55, 61, 62, 64, 65, 66, 67, 80, 81, 82, 84, 89, 99]
     otc = {30, 31, 32, 33, 34, 35, 36, 37, 41, 45, 47, 49, 52, 53, 54, 55, 61, 62, 64, 65, 66, 67, 80, 81, 82, 84, 89}
     cands = []
@@ -113,11 +111,9 @@ def check_long_term_conditions(daily_df):
 def get_stock_data(ticker, interval, period):
     try:
         df = yf.Ticker(ticker).history(period=period, interval=interval)
-        if df is None or df.empty or len(df) < 60:
-            return None
+        if df is None or df.empty or len(df) < 60: return None
         df = df.dropna(subset=["Open", "High", "Low", "Close"])
-        if len(df) < 60:
-            return None
+        if len(df) < 60: return None
         c = df["Close"]
         df["MA5"] = c.rolling(5).mean()
         df["MA10"] = c.rolling(10).mean()
@@ -200,5 +196,4 @@ with tab2:
 
     st.divider()
     st.subheader("📊 個股多週期技術分析圖表")
-    col1, col2 = st.columns(2)
-    with col1:
+    selected_stock = st.selectbox("選擇股票", watch_list if watch_list else ["2303.TW"], format_func=lambda x: f"{x} {get_stock_meta(x, zh_dict)[0]}")
