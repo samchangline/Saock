@@ -10,7 +10,6 @@ st.title("📈 台股多週期海選與即時看盤系統")
 if "watch_list_str" not in st.session_state:
     st.session_state["watch_list_str"] = "2303.TW, 2881.TW, 2603.TW, 3231.TW, 2356.TW"
 
-# 內建台股主流產業對照與自動生成上市櫃代號池 (完全不依賴外部網站，100%免封鎖)
 SECTOR_MAP = {
     "Technology": "科技/半導體電子業", "Financial Services": "金融保險業",
     "Industrials": "電機機械/航運工業", "Basic Materials": "鋼鐵/塑化/原物料",
@@ -20,13 +19,13 @@ SECTOR_MAP = {
 }
 
 def generate_tw_candidates():
-    # 涵蓋台股上市(.TW)與上櫃(.TWO)最核心的 1100~9999 區間常見代號
     prefixes = list(range(11, 18)) + list(range(20, 38)) + [41, 45, 47, 49, 52, 53, 54, 55, 61, 62, 64, 65, 66, 67, 80, 81, 82, 84, 89, 99]
+    otc_prefixes = {30, 31, 32, 33, 34, 35, 36, 37, 41, 45, 47, 49, 52, 53, 54, 55, 61, 62, 64, 65, 66, 67, 80, 81, 82, 84, 89}
     tw_list, two_list = [], []
     for p in prefixes:
         for tail in range(0, 100):
             code = f"{p}{tail:02d}"
-            if p in:
+            if p in otc_prefixes:
                 two_list.append(code + ".TWO")
                 tw_list.append(code + ".TW")
             else:
@@ -170,3 +169,4 @@ with tab2:
         for col, name, clr, w, dash in [("MA5", "5MA", "orange", 1, "solid"), ("MA10", "10MA", "blue", 1, "solid"), ("MA20", "20MA(布林中)", "purple", 1.5, "solid"), ("MA60", "60MA", "brown", 1.5, "solid"), ("BB_UPPER", "布林上軌", "gray", 1, "dot"), ("BB_LOWER", "布林下軌", "gray", 1, "dot")]:
             fig.add_trace(go.Scatter(x=p_df.index, y=p_df[col], name=name, line=dict(color=clr, width=w, dash=dash)), row=1, col=1)
         fig.add_trace(go.Bar(x=p_df.index, y=p_df["Volume"], name="成交量", marker_color=["red" if c >= o else "green" for c, o in zip(p_df["Close"], p_df["Open"])]), row=2, col=1)
+        fig.add_trace(go.Bar(x=p_df.index, y=p_df["MACD_HIST"], name="MACD柱", marker_color=["red" if v >= 0 else "green" for v in p_df["MACD_HIST"]]), row=3, col=1)
